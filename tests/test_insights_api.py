@@ -28,8 +28,13 @@ def question(did, number, marks, year, review="reviewed", user=USER, course=COUR
                  "user_id": user, "course_id": course}
 
 
-def mapping(qid, tid, user=USER):
-    return {"past_paper_question_id": qid, "topic_id": tid, "user_id": user}
+def mapping(qid, tid, user=USER, method="manual"):
+    return {
+        "past_paper_question_id": qid,
+        "topic_id": tid,
+        "user_id": user,
+        "mapping_method": method,
+    }
 
 
 @pytest.fixture
@@ -138,6 +143,15 @@ class TestPaperInsights:
         assert body["total_ready_papers"] == 2
         assert by_topic(body)[T_TREES]["question_count"] == 2
 
+    def test_ai_suggested_mappings_are_excluded(self, api, db, exam):
+        qid, row = question(P24, "9", 15, 2024)
+        db.seed("past_paper_questions", row)
+        db.seed("question_topic_mappings", mapping(qid, T_EMPTY, method="ai_suggested"))
+
+        empty_topic = by_topic(self.get(api))[T_EMPTY]
+        assert empty_topic["question_count"] == 0
+        assert empty_topic["papers_with_topic"] == 0
+
 
 # ================================================================ S-01
 @pytest.fixture
@@ -226,6 +240,15 @@ class TestKnowledgeMap:
         trees = by_topic(self.get(api))[T_TREES]
         assert trees["passages"]["count"] == 3 and trees["practice_questions"]["count"] == 2
 
+    def test_ai_suggested_mappings_are_excluded(self, api, db, linked):
+        qid, row = question(P24, "9", 15, 2024)
+        db.seed("past_paper_questions", row)
+        db.seed("question_topic_mappings", mapping(qid, T_EMPTY, method="ai_suggested"))
+
+        body = self.get(api)
+        assert by_topic(body)[T_EMPTY]["past_paper_questions"]["count"] == 0
+        assert body["totals"]["topics_with_past_questions"] == 2
+
 
 def world_topic():
     from tests.conftest import TOPIC
@@ -286,3 +309,12 @@ class TestTopicKnowledge:
     @pytest.mark.parametrize("limit", [0, 101, "x"])
     def test_limit_is_validated(self, api, linked, limit):
         assert self.get(api, limit=limit).status_code == 422
+
+    def test_ai_suggested_mappings_are_excluded(self, api, db, linked):
+        qid, row = question(P24, "9", 15, 2024)
+        db.seed("past_paper_questions", row)
+        db.seed("question_topic_mappings", mapping(qid, T_TREES, method="ai_suggested"))
+
+        body = self.get(api, T_TREES).json()
+        assert body["past_paper_questions"]["total"] == 2
+        assert all(q["question_id"] != qid for q in body["past_paper_questions"]["items"])

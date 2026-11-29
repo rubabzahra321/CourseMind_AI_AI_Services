@@ -94,6 +94,9 @@ DEFAULTS = {
         "attempts": 0,
         "max_attempts": 3
     },
+    "question_topic_mappings": {
+        "mapping_method": "manual"
+    },
 }
 
 

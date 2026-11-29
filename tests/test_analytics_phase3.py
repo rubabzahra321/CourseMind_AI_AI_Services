@@ -325,3 +325,129 @@ def test_gap_detector_flags_often_examined_weak_topic(
     }
 
     assert "often_examined_but_weak" in types
+
+
+def test_get_priority_weights_returns_weights_and_defaults(db, api):
+    db.seed("courses", {
+        "id": COURSE,
+        "user_id": USER,
+        "title": "Algorithms",
+        "ai_priority_weights": {
+            "frequency": 0.35,
+            "marks": 0.25,
+            "syllabus_weight": 0.20,
+            "mastery": 0.20,
+        },
+    })
+
+    expected_defaults = {
+        "frequency": 0.40,
+        "marks": 0.25,
+        "syllabus_weight": 0.20,
+        "mastery": 0.15,
+    }
+
+    service_result = analytics_service.get_priority_weights(USER, COURSE)
+    assert service_result["weights"] == {
+        "frequency": 0.35,
+        "marks": 0.25,
+        "syllabus_weight": 0.20,
+        "mastery": 0.20,
+    }
+    assert service_result["defaults"] == expected_defaults
+    assert service_result["total"] == 1.0
+    assert set(service_result["description"].keys()) == set(expected_defaults.keys())
+
+    res = api.get(
+        f"/internal/courses/{COURSE}/priority/weights",
+        params={"user_id": USER},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["weights"] == service_result["weights"]
+    assert body["defaults"] == expected_defaults
+
+
+def test_topic_evidence_and_priorities_exclude_ai_suggested_mappings(db):
+    from tests.conftest import new_id
+
+    doc2 = new_id()
+    db.seed("syllabus_topics", {
+        "id": TOPIC,
+        "user_id": USER,
+        "course_id": COURSE,
+        "title": "Binary Search",
+    })
+    db.seed(
+        "documents",
+        {
+            "id": DOC,
+            "user_id": USER,
+            "course_id": COURSE,
+            "title": "Past Paper 2024",
+            "original_filename": "paper-2024.pdf",
+            "document_type": "past_paper",
+            "academic_year": 2024,
+            "status": "ready",
+        },
+        {
+            "id": doc2,
+            "user_id": USER,
+            "course_id": COURSE,
+            "title": "Past Paper 2025",
+            "original_filename": "paper-2025.pdf",
+            "document_type": "past_paper",
+            "academic_year": 2025,
+            "status": "ready",
+        },
+    )
+
+    q_manual = db.seed("past_paper_questions", {
+        "user_id": USER,
+        "course_id": COURSE,
+        "document_id": DOC,
+        "question_number": "Q1",
+        "question_text": "Explain binary search.",
+        "marks": 4,
+        "paper_year": 2024,
+        "page_number": 1,
+        "review_status": "reviewed",
+    })
+    q_ai = db.seed("past_paper_questions", {
+        "user_id": USER,
+        "course_id": COURSE,
+        "document_id": doc2,
+        "question_number": "Q2",
+        "question_text": "Unconfirmed AI guess.",
+        "marks": 10,
+        "paper_year": 2025,
+        "page_number": 2,
+        "review_status": "reviewed",
+    })
+
+    db.seed(
+        "question_topic_mappings",
+        {
+            "user_id": USER,
+            "topic_id": TOPIC,
+            "past_paper_question_id": q_manual["id"],
+            "mapping_method": "manual",
+        },
+        {
+            "user_id": USER,
+            "topic_id": TOPIC,
+            "past_paper_question_id": q_ai["id"],
+            "mapping_method": "ai_suggested",
+            "confidence": 0.85,
+        },
+    )
+
+    evidence = analytics_service.get_topic_evidence(USER, COURSE, TOPIC)
+    assert evidence["question_count"] == 1
+    assert evidence["frequency"]["papers_with_topic"] == 1
+    assert len(evidence["papers"]) == 1
+    assert evidence["papers"][0]["questions"][0]["question_id"] == q_manual["id"]
+
+    priorities = analytics_service.get_topic_priorities(USER, COURSE)
+    topic_item = next(t for t in priorities["topics"] if t["topic_id"] == TOPIC)
+    assert topic_item["factors"]["average_question_marks"] == 4.0

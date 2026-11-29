@@ -81,6 +81,7 @@ def _question_ids_by_topic(user_id, topic_ids):
         lambda: get_db().table("question_topic_mappings")
         .select("past_paper_question_id, topic_id")
         .eq("user_id", str(user_id))
+        .eq("mapping_method", "manual")
     )
 
     wanted = set(topic_ids)

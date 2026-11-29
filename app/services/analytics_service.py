@@ -99,6 +99,7 @@ def get_priority_weights(user_id, course_id):
 
     return {
         "weights": weights,
+        "defaults": dict(DEFAULT_WEIGHTS),
         "total": round(sum(weights.values()), 4),
         "description": {
             "frequency": "How often the topic appears in reviewed past papers.",
@@ -156,6 +157,7 @@ def _question_evidence(user_id, course_id, topic_id):
         .select("past_paper_question_id")
         .eq("user_id", str(user_id))
         .eq("topic_id", str(topic_id))
+        .eq("mapping_method", "manual")
     )
 
     question_ids = list({
