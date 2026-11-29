@@ -8,6 +8,7 @@ class Settings(BaseSettings):
     ai_internal_key: str
 
     storage_bucket: str = "course-documents"
+    ml_storage_bucket: str | None = None
 
     worker_poll_seconds: float = 3.0
     worker_stale_minutes: int = 10

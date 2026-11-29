@@ -9,6 +9,7 @@ with the service-role key (joblib uses pickle, so never load untrusted files).
 import io
 
 import joblib
+from fastapi import HTTPException
 
 from app.core.config import settings
 from app.db.client import get_db
@@ -16,15 +17,34 @@ from app.repositories import ml_repository
 
 
 class SupabaseArtifactStore:
+    def _bucket_name(self) -> str:
+        return settings.ml_storage_bucket or settings.storage_bucket
+
     def put(self, path, data):
-        get_db().storage.from_(settings.storage_bucket).upload(
-            path,
-            data,
-            {"content-type": "application/octet-stream", "upsert": "true"},
-        )
+        try:
+            get_db().storage.from_(self._bucket_name()).upload(
+                path,
+                data,
+                {"content-type": "application/octet-stream", "upsert": "true"},
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to store ML model artifact: {exc}",
+            ) from exc
 
     def get(self, path):
-        return get_db().storage.from_(settings.storage_bucket).download(path)
+        try:
+            return get_db().storage.from_(self._bucket_name()).download(path)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to load ML model artifact: {exc}",
+            ) from exc
 
 
 class MemoryArtifactStore:

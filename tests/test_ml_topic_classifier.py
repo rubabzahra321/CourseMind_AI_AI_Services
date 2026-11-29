@@ -303,6 +303,38 @@ class TestTraining:
         assert api.post(TRAIN, json={}).status_code == 422
         assert api.post(TRAIN, json={"user_id": USER, "force": "maybe"}).status_code == 422
 
+    def test_storage_upload_failure_surfaces_clean_http_exception(self, api, db, monkeypatch):
+        from fastapi import HTTPException
+
+        class FailingBucket:
+            def upload(self, *_args, **_kwargs):
+                raise RuntimeError("mime type application/octet-stream is not supported")
+
+            def download(self, *_args, **_kwargs):
+                raise RuntimeError("object download unavailable")
+
+        seen_buckets = []
+
+        def failing_from_(bucket_name):
+            seen_buckets.append(bucket_name)
+            return FailingBucket()
+
+        seed_course(db)
+        monkeypatch.setattr(db.storage, "from_", failing_from_)
+        monkeypatch.setattr(settings, "ml_storage_bucket", "ml-artifacts")
+        registry.set_artifact_store(registry.SupabaseArtifactStore())
+
+        r = train(api)
+        assert r.status_code == 502
+        assert "Failed to store ML model artifact" in r.json()["detail"]
+        assert db.rows("ml_models") == []
+        assert seen_buckets == ["ml-artifacts"]
+
+        with pytest.raises(HTTPException) as exc_info:
+            registry.SupabaseArtifactStore().get("ml-models/test.joblib")
+        assert exc_info.value.status_code == 502
+        assert "Failed to load ML model artifact" in exc_info.value.detail
+
 
 # ============================================================ status
 class TestStatus:
