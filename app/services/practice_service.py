@@ -70,6 +70,91 @@ def _update_idempotency_request(
     )
 
 
+def _compute_request_hash(hash_payload: dict) -> str:
+    return hashlib.sha256(
+        json.dumps(hash_payload, sort_keys=True).encode()
+    ).hexdigest()
+
+
+def reserve_idempotency_request(
+    user_id,
+    course_id,
+    idempotency_key,
+    hash_payload,
+):
+    """Reserve or replay an AI generation request in ai_idempotency_requests.
+
+    Returns the cached response dict when already completed, or None when the
+    caller should proceed with generation. Raises IdempotencyConflict (HTTP 409)
+    for in-flight duplicates and ValueError for mismatched request hashes.
+    """
+    if not idempotency_key:
+        return None
+
+    request_hash = _compute_request_hash(hash_payload)
+    existing = _get_idempotency_request(user_id, course_id, idempotency_key)
+
+    if existing:
+        if existing["request_hash"] != request_hash:
+            raise ValueError(
+                "Idempotency key was already used for a different request"
+            )
+
+        if existing["status"] == "completed":
+            return existing["response"]
+
+        if existing["status"] == "processing":
+            raise IdempotencyConflict(
+                "This question generation request is already processing"
+            )
+
+        _update_idempotency_request(
+            user_id,
+            course_id,
+            idempotency_key,
+            {"status": "processing", "response": None},
+        )
+        return None
+
+    try:
+        _create_idempotency_request(
+            user_id,
+            course_id,
+            idempotency_key,
+            request_hash,
+        )
+    except Exception:
+        # Two identical requests arrived together and the other one
+        # inserted the key first (unique violation). Treat it as
+        # "already processing" instead of crashing with a 500.
+        if _get_idempotency_request(user_id, course_id, idempotency_key):
+            raise IdempotencyConflict(
+                "This question generation request is already processing"
+            )
+        raise
+
+    return None
+
+
+def complete_idempotency_request(
+    user_id,
+    course_id,
+    idempotency_key,
+    response=None,
+    *,
+    failed: bool = False,
+):
+    if not idempotency_key:
+        return
+
+    values = (
+        {"status": "failed"}
+        if failed
+        else {"status": "completed", "response": response}
+    )
+    _update_idempotency_request(user_id, course_id, idempotency_key, values)
+
+
 # =========================================================
 # GENERATE QUESTIONS WITH IDEMPOTENCY
 # =========================================================
@@ -83,64 +168,21 @@ def generate_questions(
     difficulty,
     idempotency_key=None,
 ):
-    request_hash = hashlib.sha256(
-        json.dumps({
+    replayed = reserve_idempotency_request(
+        user_id=user_id,
+        course_id=course_id,
+        idempotency_key=idempotency_key,
+        hash_payload={
             "user_id": user_id,
             "course_id": course_id,
             "topic_id": topic_id,
             "document_id": document_id,
             "number_of_questions": number_of_questions,
             "difficulty": difficulty,
-        }, sort_keys=True).encode()
-    ).hexdigest()
-
-    if idempotency_key:
-        existing = _get_idempotency_request(
-            user_id,
-            course_id,
-            idempotency_key,
-        )
-
-        if existing:
-            if existing["request_hash"] != request_hash:
-                raise ValueError(
-                    "Idempotency key was already used for a different request"
-                )
-
-            if existing["status"] == "completed":
-                return existing["response"]
-
-            if existing["status"] == "processing":
-                raise IdempotencyConflict(
-                    "This question generation request is already processing"
-                )
-
-            _update_idempotency_request(
-                user_id,
-                course_id,
-                idempotency_key,
-                {"status": "processing", "response": None},
-            )
-
-        else:
-            try:
-                _create_idempotency_request(
-                    user_id,
-                    course_id,
-                    idempotency_key,
-                    request_hash,
-                )
-            except Exception:
-                # Two identical requests arrived together and the other one
-                # inserted the key first (unique violation). Treat it as
-                # "already processing" instead of crashing with a 500.
-                if _get_idempotency_request(
-                    user_id, course_id, idempotency_key
-                ):
-                    raise IdempotencyConflict(
-                        "This question generation request is already processing"
-                    )
-                raise
+        },
+    )
+    if replayed is not None:
+        return replayed
 
     saved_ids = []
 
@@ -362,6 +404,7 @@ def start_practice(
         result_questions.append({
             "id": question["id"],
             "question_text": question["question_text"],
+            "question_type": question.get("question_type") or "mcq",
             "difficulty": question["difficulty"],
             "options": options.data or [],
             "source": source,

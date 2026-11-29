@@ -1,11 +1,17 @@
+import json
+import logging
 from uuid import UUID
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from app.ai.question_formats_generator import GeminiGenerationError
 from app.core.security import require_internal_key
 from app.services import practice_formats_service
+from app.services.practice_service import IdempotencyConflict
+
+logger = logging.getLogger(__name__)
 
 
 router = APIRouter(
@@ -18,6 +24,7 @@ class GenerateFormatRequest(BaseModel):
     user_id: UUID
     topic_id: UUID
     document_id: UUID
+    idempotency_key: UUID | None = None
     question_type: Literal[
         "mcq",
         "true_false",
@@ -56,12 +63,28 @@ def generate_questions(
             question_type=body.question_type,
             number_of_questions=body.number_of_questions,
             difficulty=body.difficulty,
+            idempotency_key=(
+                str(body.idempotency_key)
+                if body.idempotency_key
+                else None
+            ),
         )
+
+    except IdempotencyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+    except (GeminiGenerationError, json.JSONDecodeError) as exc:
+        logger.exception("Gemini or response parsing failure during practice format generation")
+        raise HTTPException(
+            status_code=502,
+            detail="The AI model did not return a usable response. Please try again.",
+        ) from exc
 
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
     except Exception as exc:
+        logger.exception("Unexpected error during practice format generation")
         raise HTTPException(
             status_code=500,
             detail="Question generation failed",
@@ -85,6 +108,7 @@ def start_practice(
         raise HTTPException(status_code=400, detail=str(exc))
 
     except Exception as exc:
+        logger.exception("Unexpected error starting practice format session")
         raise HTTPException(
             status_code=500,
             detail="Could not start practice session",
@@ -117,6 +141,7 @@ def submit_answer(
         raise HTTPException(status_code=400, detail=str(exc))
 
     except Exception as exc:
+        logger.exception("Unexpected error submitting practice format answer")
         raise HTTPException(
             status_code=500,
             detail="Could not submit practice answer",

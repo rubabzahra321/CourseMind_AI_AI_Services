@@ -217,3 +217,89 @@ def test_completed_session_accepts_no_more_answers(api, db, world):
 def test_negative_response_time_is_rejected(api, db, world):
     sid, qs = open_session(api, db)
     assert attempt(api, sid, qs[0][0], qs[0][2], response_time_seconds=-1).status_code == 422
+
+
+def test_list_questions_returns_question_type_and_max_marks_for_all_formats(api, db, world):
+    cases = [
+        ("mcq", None),
+        ("true_false", None),
+        ("short_answer", 4),
+        ("long_answer", 10),
+    ]
+    seeded_ids = {}
+    for qtype, marks in cases:
+        row = db.seed(
+            "generated_questions",
+            {
+                "user_id": USER,
+                "course_id": COURSE,
+                "topic_id": TOPIC,
+                "source_document_id": DOC,
+                "question_text": f"Question for {qtype}",
+                "explanation": "Hidden before answering",
+                "difficulty": "medium",
+                "question_type": qtype,
+                "max_marks": marks,
+                "expected_answer": "Secret expected answer",
+                "answer_rubric": "Secret rubric",
+                "status": "active",
+            },
+        )
+        seeded_ids[row["id"]] = (qtype, marks)
+
+    r = api.post(f"{BASE}/questions", json={"user_id": USER})
+    assert r.status_code == 200
+    items = r.json()
+    assert len(items) == len(cases)
+    for item in items:
+        expected_type, expected_marks = seeded_ids[item["id"]]
+        assert item["question_type"] == expected_type
+        assert item["max_marks"] == expected_marks
+
+
+def test_list_questions_never_contains_expected_answer_or_answer_rubric(api, db, world):
+    db.seed(
+        "generated_questions",
+        {
+            "user_id": USER,
+            "course_id": COURSE,
+            "topic_id": TOPIC,
+            "source_document_id": DOC,
+            "question_text": "Explain BST invariant",
+            "explanation": "BST explanation",
+            "difficulty": "medium",
+            "question_type": "short_answer",
+            "max_marks": 5,
+            "expected_answer": "Left <= Node < Right",
+            "answer_rubric": "2 marks definition, 3 marks example",
+            "status": "active",
+        },
+    )
+    r = api.post(f"{BASE}/questions", json={"user_id": USER})
+    assert r.status_code == 200
+    items = r.json()
+    assert len(items) == 1
+    assert "expected_answer" not in items[0]
+    assert "answer_rubric" not in items[0]
+
+
+def test_start_session_includes_question_type(api, db, world):
+    q1 = db.seed(
+        "generated_questions",
+        {
+            "user_id": USER,
+            "course_id": COURSE,
+            "topic_id": TOPIC,
+            "source_document_id": DOC,
+            "question_text": "TF Q",
+            "explanation": "TF explanation",
+            "difficulty": "easy",
+            "question_type": "true_false",
+            "status": "active",
+        },
+    )["id"]
+    q2 = seed_question(db)[0]
+    r = start(api, [q1, q2])
+    assert r.status_code == 200
+    questions = r.json()["questions"]
+    assert [q["question_type"] for q in questions] == ["true_false", "mcq"]

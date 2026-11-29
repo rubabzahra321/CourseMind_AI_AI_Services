@@ -122,7 +122,8 @@ def list_questions(user_id, course_id, topic_id=None, limit=20):
         .table("generated_questions")
         .select(
             "id, topic_id, source_document_id, source_page_start, "
-            "source_page_end, question_text, explanation, difficulty, created_at"
+            "source_page_end, question_text, explanation, difficulty, "
+            "question_type, max_marks, created_at"
         )
         .eq("user_id", user_id)
         .eq("course_id", course_id)

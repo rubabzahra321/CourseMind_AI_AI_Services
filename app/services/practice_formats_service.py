@@ -3,6 +3,7 @@ from app.core.config import settings
 from app.db.client import get_db
 from app.db.helpers import data_of
 
+from app.ai import gemini
 from app.ai.question_formats_generator import (
     generate_practice_questions,
 )
@@ -10,6 +11,10 @@ from app.ai.question_formats_generator import (
 from app.repositories import (
     question_repository,
     practice_repository,
+)
+from app.services.practice_service import (
+    complete_idempotency_request,
+    reserve_idempotency_request,
 )
 
 
@@ -21,6 +26,78 @@ SUPPORTED_TYPES = {
 }
 
 
+def _select_topic_material_chunks(user_id, course_id, topic, document_id):
+    db = get_db()
+
+    # 1. Prefer passages explicitly linked to this topic inside the chosen document.
+    try:
+        links_result = (
+            db.table("topic_chunk_links")
+            .select("chunk_id")
+            .eq("user_id", user_id)
+            .eq("course_id", course_id)
+            .eq("topic_id", topic["id"])
+            .eq("document_id", document_id)
+            .execute()
+        )
+        linked_ids = list(
+            dict.fromkeys(
+                row["chunk_id"]
+                for row in (links_result.data or [])
+                if row.get("chunk_id")
+            )
+        )
+        if linked_ids:
+            chunks_result = (
+                db.table("document_chunks")
+                .select("content, page_start, page_end, chunk_index")
+                .eq("document_id", document_id)
+                .eq("course_id", course_id)
+                .eq("user_id", user_id)
+                .in_("id", linked_ids)
+                .order("chunk_index")
+                .execute()
+            )
+            linked_chunks = [
+                row for row in (chunks_result.data or []) if row.get("content")
+            ]
+            if linked_chunks:
+                return linked_chunks
+    except Exception:
+        pass
+
+    # 2. Otherwise search matching chunks with the topic title embedding restricted to this document.
+    try:
+        query_embedding = gemini.embed_query(topic["title"])
+        vector_text = "[" + ",".join(str(float(value)) for value in query_embedding) + "]"
+        rpc_result = db.rpc(
+            "match_document_chunks",
+            {
+                "p_query_embedding": vector_text,
+                "p_user_id": user_id,
+                "p_course_id": course_id,
+                "p_match_count": settings.rag_top_k * 3,
+                "p_min_similarity": settings.rag_min_similarity,
+            },
+        ).execute()
+        matched_chunks = [
+            row
+            for row in (rpc_result.data or [])
+            if str(row.get("document_id")) == str(document_id) and row.get("content")
+        ]
+        if matched_chunks:
+            return matched_chunks
+    except Exception:
+        pass
+
+    # 3. Fall back to the first chunks of the document.
+    return question_repository.get_document_chunks(
+        user_id,
+        course_id,
+        document_id,
+    )
+
+
 def generate_questions(
     user_id,
     course_id,
@@ -29,106 +106,153 @@ def generate_questions(
     question_type,
     number_of_questions,
     difficulty,
+    idempotency_key=None,
 ):
     if question_type not in SUPPORTED_TYPES:
         raise ValueError("Unsupported question type")
 
-    topic = question_repository.get_topic(
-        user_id,
-        course_id,
-        topic_id,
+    replayed = reserve_idempotency_request(
+        user_id=user_id,
+        course_id=course_id,
+        idempotency_key=idempotency_key,
+        hash_payload={
+            "user_id": user_id,
+            "course_id": course_id,
+            "topic_id": topic_id,
+            "document_id": document_id,
+            "question_type": question_type,
+            "number_of_questions": number_of_questions,
+            "difficulty": difficulty,
+        },
     )
+    if replayed is not None:
+        return replayed
 
-    if not topic:
-        raise ValueError("Topic not found in this course")
-
-    document = question_repository.get_document(
-        user_id,
-        course_id,
-        document_id,
-    )
-
-    if not document:
-        raise ValueError("Ready source document not found")
-
-    chunks = question_repository.get_document_chunks(
-        user_id,
-        course_id,
-        document_id,
-    )
-
-    if not chunks:
-        raise ValueError("Source document has no extracted text")
-
-    material = "\n\n".join(
-        f"Page {chunk.get('page_start') or 'Unknown'}:\n"
-        f"{chunk['content']}"
-        for chunk in chunks
-    )
-
-    material = material[:settings.mcq_context_max_chars]
-
-    generated = generate_practice_questions(
-        topic_title=topic["title"],
-        question_type=question_type,
-        difficulty=difficulty,
-        number_of_questions=number_of_questions,
-        material=material,
-    )
-
-    db = get_db()
     saved_ids = []
 
-    for question in generated:
-        result = (
-            db.table("generated_questions")
-            .insert({
-                "user_id": user_id,
-                "course_id": course_id,
-                "topic_id": topic_id,
-                "source_document_id": document_id,
-                "question_text": question["question_text"],
-                "explanation": question["explanation"],
-                "difficulty": difficulty,
-                "question_type": question_type,
-                "expected_answer": question.get("expected_answer"),
-                "answer_rubric": question.get("answer_rubric"),
-                "max_marks": question.get("max_marks"),
-                "generation_model": settings.gemini_chat_model,
-                "status": "active",
-            })
-            .select("id")
-            .single()
-            .execute()
+    try:
+        topic = question_repository.get_topic(
+            user_id,
+            course_id,
+            topic_id,
         )
 
-        question_id = result.data["id"]
+        if not topic:
+            raise ValueError("Topic not found in this course")
 
-        options = question.get("options") or []
+        document = question_repository.get_document(
+            user_id,
+            course_id,
+            document_id,
+        )
 
-        if options:
-            option_rows = []
+        if not document:
+            raise ValueError("Ready source document not found")
 
-            for index, option in enumerate(options, start=1):
-                option_rows.append({
-                    "question_id": question_id,
-                    "option_text": option["option_text"],
-                    "option_order": index,
-                    "is_correct": option["is_correct"],
+        chunks = _select_topic_material_chunks(
+            user_id=user_id,
+            course_id=course_id,
+            topic=topic,
+            document_id=document_id,
+        )
+
+        if not chunks:
+            raise ValueError("Source document has no extracted text")
+
+        material = "\n\n".join(
+            f"Page {chunk.get('page_start') or 'Unknown'}:\n"
+            f"{chunk['content']}"
+            for chunk in chunks
+        )
+
+        material = material[:settings.mcq_context_max_chars]
+
+        generated = generate_practice_questions(
+            topic_title=topic["title"],
+            question_type=question_type,
+            difficulty=difficulty,
+            number_of_questions=number_of_questions,
+            material=material,
+        )
+
+        db = get_db()
+
+        for question in generated:
+            result = (
+                db.table("generated_questions")
+                .insert({
+                    "user_id": user_id,
+                    "course_id": course_id,
+                    "topic_id": topic_id,
+                    "source_document_id": document_id,
+                    "question_text": question["question_text"],
+                    "explanation": question["explanation"],
+                    "difficulty": difficulty,
+                    "question_type": question_type,
+                    "expected_answer": question.get("expected_answer"),
+                    "answer_rubric": question.get("answer_rubric"),
+                    "max_marks": question.get("max_marks"),
+                    "generation_model": settings.gemini_chat_model,
+                    "status": "active",
                 })
+                .select("id")
+                .single()
+                .execute()
+            )
 
-            db.table("question_options").insert(option_rows).execute()
+            question_id = result.data["id"]
+            saved_ids.append(question_id)
 
-        saved_ids.append(question_id)
+            options = question.get("options") or []
 
-    return {
-        "topic_id": topic_id,
-        "document_id": document_id,
-        "question_type": question_type,
-        "difficulty": difficulty,
-        "generated_count": len(saved_ids),
-        "question_ids": saved_ids,
-    }
+            if options:
+                option_rows = []
+
+                for index, option in enumerate(options, start=1):
+                    option_rows.append({
+                        "question_id": question_id,
+                        "option_text": option["option_text"],
+                        "option_order": index,
+                        "is_correct": option["is_correct"],
+                    })
+
+                db.table("question_options").insert(option_rows).execute()
+
+        response = {
+            "topic_id": topic_id,
+            "document_id": document_id,
+            "question_type": question_type,
+            "difficulty": difficulty,
+            "requested_count": number_of_questions,
+            "generated_count": len(saved_ids),
+            "question_ids": saved_ids,
+        }
+
+        complete_idempotency_request(
+            user_id=user_id,
+            course_id=course_id,
+            idempotency_key=idempotency_key,
+            response=response,
+        )
+
+        return response
+    except Exception:
+        if saved_ids:
+            try:
+                question_repository.delete_generated_questions(
+                    user_id,
+                    course_id,
+                    saved_ids,
+                )
+            except Exception:
+                pass
+        complete_idempotency_request(
+            user_id=user_id,
+            course_id=course_id,
+            idempotency_key=idempotency_key,
+            failed=True,
+        )
+        raise
 
 
 def start_practice(

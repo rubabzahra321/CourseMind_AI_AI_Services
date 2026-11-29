@@ -1,13 +1,20 @@
 import json
-from google import genai
 from google.genai import types
 
+from app.ai import gemini
+from app.ai.gemini import get_gemini_client
 from app.core.config import settings
 
+_DEFAULT_GET_GEMINI_CLIENT = get_gemini_client
+client = None
 
-client = genai.Client(
-    api_key=settings.gemini_api_key
-)
+
+def _get_client():
+    if client is not None:
+        return client
+    if get_gemini_client is not _DEFAULT_GET_GEMINI_CLIENT:
+        return get_gemini_client()
+    return gemini.get_gemini_client()
 
 
 def generate_mcqs(
@@ -70,7 +77,8 @@ Study material:
 {material}
 """
 
-    response = client.models.generate_content(
+    active_client = _get_client()
+    response = active_client.models.generate_content(
         model=settings.gemini_chat_model,
         contents=prompt,
         config=types.GenerateContentConfig(
