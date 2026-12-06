@@ -143,7 +143,7 @@ def test_generate_all_four_question_types(
         for row in saved_questions:
             assert row["expected_answer"] is None
             assert row["answer_rubric"] is None
-            assert row["max_marks"] is None
+            assert row["max_marks"] == 1
 
 
 def test_compute_max_output_tokens_caps_at_model_limit():
@@ -602,3 +602,264 @@ def test_submit_answer_saves_written_pending_review_and_rejects_invalid_submissi
     attempts = db.rows("practice_attempts")
     assert len(attempts) == 2
     assert all(a["grading_status"] == "pending_review" for a in attempts)
+
+
+def test_true_false_without_max_marks_inserts_one(api, db, world, monkeypatch):
+    tf_no_marks = json.dumps({
+        "questions": [
+            {
+                "question_text": "Every binary tree is a binary search tree.",
+                "explanation": "A binary tree does not enforce ordering.",
+                "options": [
+                    {"option_text": "True", "is_correct": False},
+                    {"option_text": "False", "is_correct": True},
+                ],
+            }
+        ]
+    })
+    _fake_gemini_client(monkeypatch, [tf_no_marks])
+
+    inserted_payloads = []
+    original_table = db.table
+
+    def spying_table(name):
+        tbl = original_table(name)
+        if name == "generated_questions":
+            orig_insert = tbl.insert
+
+            def record_insert(payload):
+                inserted_payloads.append(dict(payload))
+                return orig_insert(payload)
+
+            tbl.insert = record_insert
+        return tbl
+
+    monkeypatch.setattr(db, "table", spying_table)
+
+    res = api.post(
+        f"/internal/courses/{COURSE}/practice/formats/generate",
+        json={
+            "user_id": USER,
+            "topic_id": TOPIC,
+            "document_id": DOC,
+            "question_type": "true_false",
+            "number_of_questions": 1,
+            "difficulty": "easy",
+        },
+    )
+
+    assert res.status_code == 200
+    assert res.json()["generated_count"] == 1
+    assert len(inserted_payloads) == 1
+    assert inserted_payloads[0]["max_marks"] == 1
+    assert inserted_payloads[0]["expected_answer"] is None
+    assert inserted_payloads[0]["answer_rubric"] is None
+
+    saved = db.rows("generated_questions")
+    assert len(saved) == 1
+    assert saved[0]["max_marks"] == 1
+
+
+def test_mcq_with_null_max_marks_inserts_one(api, db, world, monkeypatch):
+    mcq_null_marks = json.dumps({
+        "questions": [
+            {
+                "question_text": "What is the time complexity of BST search on average?",
+                "explanation": "Balanced BST height is O(log n).",
+                "options": [
+                    {"option_text": "O(log n)", "is_correct": True},
+                    {"option_text": "O(1)", "is_correct": False},
+                    {"option_text": "O(n^2)", "is_correct": False},
+                    {"option_text": "O(2^n)", "is_correct": False},
+                ],
+                "expected_answer": None,
+                "answer_rubric": None,
+                "max_marks": None,
+            }
+        ]
+    })
+    calls = _fake_gemini_client(monkeypatch, [mcq_null_marks])
+
+    inserted_payloads = []
+    original_table = db.table
+
+    def spying_table(name):
+        tbl = original_table(name)
+        if name == "generated_questions":
+            orig_insert = tbl.insert
+
+            def record_insert(payload):
+                inserted_payloads.append(dict(payload))
+                return orig_insert(payload)
+
+            tbl.insert = record_insert
+        return tbl
+
+    monkeypatch.setattr(db, "table", spying_table)
+
+    res = api.post(
+        f"/internal/courses/{COURSE}/practice/formats/generate",
+        json={
+            "user_id": USER,
+            "topic_id": TOPIC,
+            "document_id": DOC,
+            "question_type": "mcq",
+            "number_of_questions": 1,
+            "difficulty": "medium",
+        },
+    )
+
+    assert res.status_code == 200
+    assert len(inserted_payloads) == 1
+    assert inserted_payloads[0]["max_marks"] == 1
+    assert db.rows("generated_questions")[0]["max_marks"] == 1
+    assert '"max_marks": null' not in calls[0]["contents"]
+    assert '"max_marks": 1' in calls[0]["contents"]
+
+
+def test_short_answer_with_positive_max_marks_preserves_value(api, db, world, monkeypatch):
+    short_five = json.dumps({
+        "questions": [
+            {
+                "question_text": "Explain BST insertion.",
+                "explanation": "Compare with root and recurse left or right.",
+                "options": [],
+                "expected_answer": "Walk down left/right based on key comparison until reaching None.",
+                "answer_rubric": "3 marks for comparison logic, 2 marks for leaf placement.",
+                "max_marks": 5,
+            }
+        ]
+    })
+    _fake_gemini_client(monkeypatch, [short_five])
+
+    res = api.post(
+        f"/internal/courses/{COURSE}/practice/formats/generate",
+        json={
+            "user_id": USER,
+            "topic_id": TOPIC,
+            "document_id": DOC,
+            "question_type": "short_answer",
+            "number_of_questions": 1,
+            "difficulty": "medium",
+        },
+    )
+
+    assert res.status_code == 200
+    saved = db.rows("generated_questions")
+    assert len(saved) == 1
+    assert saved[0]["max_marks"] == 5
+
+
+@pytest.mark.parametrize("bad_marks", [0, -3, True, "5", None])
+def test_short_answer_with_invalid_max_marks_raises_value_error(monkeypatch, bad_marks):
+    bad_short = json.dumps({
+        "questions": [
+            {
+                "question_text": "Explain BST deletion.",
+                "explanation": "Handle 0, 1, or 2 children.",
+                "options": [],
+                "expected_answer": "Replace with inorder successor when node has two children.",
+                "answer_rubric": "Covers all 3 deletion cases.",
+                "max_marks": bad_marks,
+            }
+        ]
+    })
+    _fake_gemini_client(monkeypatch, [bad_short, bad_short])
+
+    with pytest.raises(ValueError, match="max_marks"):
+        qfg.generate_practice_questions(
+            topic_title="Binary Trees",
+            question_type="short_answer",
+            difficulty="medium",
+            number_of_questions=1,
+            material="Binary trees material.",
+        )
+
+
+def test_resolve_max_marks_helper_guards():
+    assert practice_formats_service._resolve_max_marks("mcq", {"max_marks": None}) == 1
+    assert practice_formats_service._resolve_max_marks("true_false", {"max_marks": 10}) == 1
+    assert practice_formats_service._resolve_max_marks("short_answer", {"max_marks": 5}) == 5
+    assert practice_formats_service._resolve_max_marks("long_answer", {"max_marks": 7.5}) == 7.5
+    assert practice_formats_service._resolve_max_marks("short_answer", {"max_marks": True}) == 1
+    assert practice_formats_service._resolve_max_marks("short_answer", {"max_marks": 0}) == 1
+    assert practice_formats_service._resolve_max_marks("short_answer", {"max_marks": -2}) == 1
+    assert practice_formats_service._resolve_max_marks("short_answer", {}) == 1
+
+
+def test_unexpected_supabase_error_logs_details_and_returns_generic_500(
+    api, db, world, monkeypatch, caplog
+):
+    class FakeAPIError(Exception):
+        def __init__(self):
+            super().__init__("null value in column max_marks")
+            self.code = "23502"
+            self.message = 'null value in column "max_marks" violates not-null constraint'
+            self.details = "Failing row contains (..., null)"
+
+    _fake_gemini_client(monkeypatch, [_payload_for("short_answer", 1)])
+    original_table = db.table
+
+    def failing_table(name):
+        tbl = original_table(name)
+        if name == "generated_questions":
+            def raise_api_error(_payload):
+                raise FakeAPIError()
+            tbl.insert = raise_api_error
+        return tbl
+
+    monkeypatch.setattr(db, "table", failing_table)
+
+    with caplog.at_level("ERROR"):
+        res = api.post(
+            f"/internal/courses/{COURSE}/practice/formats/generate",
+            json={
+                "user_id": USER,
+                "topic_id": TOPIC,
+                "document_id": DOC,
+                "question_type": "short_answer",
+                "number_of_questions": 1,
+                "difficulty": "medium",
+            },
+        )
+
+    assert res.status_code == 500
+    assert res.json()["detail"] == "Question generation failed"
+    assert "23502" not in res.text
+    assert any("23502" in rec.message and "Failing row" in rec.message for rec in caplog.records)
+
+
+def test_worker_retries_transient_network_errors_with_exponential_backoff(monkeypatch, caplog):
+    import httpx
+    from app import worker
+
+    attempts = {"startup": 0, "claim": 0}
+    sleeps = []
+
+    def fake_recover():
+        attempts["startup"] += 1
+        if attempts["startup"] <= 3:
+            raise httpx.ConnectError("[Errno 11001] getaddrinfo failed")
+
+    def fake_claim(_worker_id):
+        attempts["claim"] += 1
+        if attempts["claim"] <= 2:
+            raise httpx.TimeoutException("timed out")
+        worker.running = False
+        return None
+
+    monkeypatch.setattr(worker.processing_service, "recover_stale_jobs", fake_recover)
+    monkeypatch.setattr(worker.job_repository, "claim_next", fake_claim)
+    monkeypatch.setattr(worker, "update_worker_heartbeat", lambda _wid: None)
+    monkeypatch.setattr(worker.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(worker.signal, "signal", lambda *_args: None)
+    monkeypatch.setattr(worker, "running", True)
+
+    with caplog.at_level("WARNING"):
+        worker.main()
+
+    assert attempts["startup"] == 4
+    assert attempts["claim"] == 3
+    assert sleeps == [3.0, 6.0, 12.0, 3.0, 6.0, worker.settings.worker_poll_seconds]
+    assert any("getaddrinfo failed" in rec.message for rec in caplog.records)
+    assert any("timed out" in rec.message for rec in caplog.records)

@@ -134,6 +134,8 @@ def _extract_valid_questions(raw_text: str | None, question_type: str) -> tuple[
     for item in raw_questions:
         try:
             _validate_question(item, question_type)
+            if question_type in {"mcq", "true_false"}:
+                item = {**item, "max_marks": 1}
             valid.append(item)
         except ValueError as exc:
             if first_error is None:
@@ -225,15 +227,16 @@ Return valid JSON in this structure:
             "options": [],
             "expected_answer": null,
             "answer_rubric": null,
-            "max_marks": null
+            "max_marks": 1
         }}
     ]
 }}
 
-For MCQ and true_false, fill options and set written-answer fields to null.
+For MCQ and true_false, fill options, set expected_answer and answer_rubric to null,
+and set max_marks to 1.
 
 For short_answer and long_answer, use an empty options array and fill
-expected_answer, answer_rubric, and max_marks.
+expected_answer, answer_rubric, and a positive numeric max_marks.
 
 Study material:
 {material}

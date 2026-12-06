@@ -1,4 +1,6 @@
 
+import math
+
 from app.core.config import settings
 from app.db.client import get_db
 from app.db.helpers import data_of
@@ -24,6 +26,21 @@ SUPPORTED_TYPES = {
     "short_answer",
     "long_answer",
 }
+
+
+def _resolve_max_marks(question_type: str, question: dict) -> float | int:
+    """Return a positive numeric max_marks, forcing 1 for objective questions."""
+    if question_type in {"mcq", "true_false"}:
+        return 1
+    raw = question.get("max_marks")
+    if (
+        isinstance(raw, (int, float))
+        and not isinstance(raw, bool)
+        and math.isfinite(raw)
+        and raw > 0
+    ):
+        return raw
+    return 1
 
 
 def _select_topic_material_chunks(user_id, course_id, topic, document_id):
@@ -177,6 +194,8 @@ def generate_questions(
 
         db = get_db()
 
+        is_written = question_type in {"short_answer", "long_answer"}
+
         for question in generated:
             result = (
                 db.table("generated_questions")
@@ -189,9 +208,13 @@ def generate_questions(
                     "explanation": question["explanation"],
                     "difficulty": difficulty,
                     "question_type": question_type,
-                    "expected_answer": question.get("expected_answer"),
-                    "answer_rubric": question.get("answer_rubric"),
-                    "max_marks": question.get("max_marks"),
+                    "expected_answer": (
+                        question.get("expected_answer") if is_written else None
+                    ),
+                    "answer_rubric": (
+                        question.get("answer_rubric") if is_written else None
+                    ),
+                    "max_marks": _resolve_max_marks(question_type, question),
                     "generation_model": settings.gemini_chat_model,
                     "status": "active",
                 })

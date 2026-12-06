@@ -84,7 +84,13 @@ def generate_questions(
         raise HTTPException(status_code=400, detail=str(exc))
 
     except Exception as exc:
-        logger.exception("Unexpected error during practice format generation")
+        logger.exception(
+            "Unexpected error during practice format generation "
+            "(code=%s, message=%s, details=%s)",
+            getattr(exc, "code", None),
+            getattr(exc, "message", None),
+            getattr(exc, "details", None),
+        )
         raise HTTPException(
             status_code=500,
             detail="Question generation failed",
