@@ -1,6 +1,6 @@
 from app.db.client import get_db
 from app.db.helpers import data_of
-
+from collections import defaultdict
 
 def get_topic(user_id, course_id, topic_id):
     result = (
@@ -129,36 +129,50 @@ def list_questions(user_id, course_id, topic_id=None, limit=20):
         .eq("course_id", course_id)
         .eq("status", "active")
     )
-
     if topic_id:
         query = query.eq("topic_id", topic_id)
 
-    result = query.order("created_at", desc=True).limit(limit).execute()
+    questions = query.order("created_at", desc=True).limit(limit).execute().data or []
+    if not questions:
+        return questions
 
-    questions = result.data or []
-
-    for question in questions:
-        option_result = (
-            get_db()
-            .table("question_options")
-            .select("id, option_text, option_order")
-            .eq("question_id", question["id"])
-            .order("option_order")
-            .execute()
+    # ONE query for all options
+    opt_rows = (
+        get_db().table("question_options")
+        .select("id, question_id, option_text, option_order")
+        .in_("question_id", [q["id"] for q in questions])
+        .order("option_order")
+        .execute().data or []
+    )
+    options_by_q = defaultdict(list)
+    for r in opt_rows:
+        options_by_q[r["question_id"]].append(
+            {"id": r["id"], "option_text": r["option_text"], "option_order": r["option_order"]}
         )
 
-        question["options"] = option_result.data or []
-
-        question["source"] = get_source_reference(
-            user_id=user_id,
-            course_id=course_id,
-            document_id=question.get("source_document_id"),
-            page_start=question.get("source_page_start"),
-            page_end=question.get("source_page_end"),
+    # ONE query for all source documents
+    doc_ids = list({q["source_document_id"] for q in questions if q.get("source_document_id")})
+    docs = {}
+    if doc_ids:
+        rows = (
+            get_db().table("documents")
+            .select("id, title, original_filename")
+            .eq("course_id", course_id).eq("user_id", user_id)
+            .in_("id", doc_ids)
+            .execute().data or []
         )
+        docs = {d["id"]: d for d in rows}
 
+    for q in questions:
+        q["options"] = options_by_q.get(q["id"], [])
+        d = docs.get(q.get("source_document_id"))
+        q["source"] = None if not d else {
+            "document_id": d["id"],
+            "document_title": d.get("title") or d.get("original_filename") or "Source document",
+            "page_start": q.get("source_page_start"),
+            "page_end": q.get("source_page_end"),
+        }
     return questions
-
 
 def get_source_reference(
     user_id,

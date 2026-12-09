@@ -1,4 +1,3 @@
-
 import math
 from collections import defaultdict
 from uuid import UUID
@@ -352,6 +351,94 @@ def _branch_sizes(topics):
     return sizes
 
 
+def _chunks(items, size=40):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def _question_evidence_bulk(user_id, course_id, topic_ids):
+    """
+    Returns {topic_id: [evidence, ...]} for many topics at once.
+
+    Replaces calling _question_evidence() once per topic (3 Supabase
+    round trips each) with a handful of batched queries in total.
+    """
+    topic_set = set(topic_ids)
+
+    mappings = _rows(
+        _db().table("question_topic_mappings")
+        .select("topic_id, past_paper_question_id")
+        .eq("user_id", str(user_id))
+        .eq("mapping_method", "manual")
+    )
+    mappings = [m for m in mappings if str(m["topic_id"]) in topic_set]
+
+    if not mappings:
+        return {}
+
+    all_qids = list({m["past_paper_question_id"] for m in mappings})
+
+    questions = {}
+    for chunk in _chunks(all_qids):
+        for row in _rows(
+            _db().table("past_paper_questions")
+            .select(
+                "id, document_id, question_number, question_text, "
+                "marks, paper_year, page_number, review_status"
+            )
+            .eq("user_id", str(user_id))
+            .eq("course_id", str(course_id))
+            .eq("review_status", "reviewed")
+            .in_("id", chunk)
+        ):
+            questions[row["id"]] = row
+
+    doc_ids = list({q["document_id"] for q in questions.values()})
+
+    documents = {}
+    for chunk in _chunks(doc_ids):
+        for row in _rows(
+            _db().table("documents")
+            .select("id, title, original_filename, academic_year")
+            .eq("user_id", str(user_id))
+            .eq("course_id", str(course_id))
+            .eq("document_type", "past_paper")
+            .eq("status", "ready")
+            .in_("id", chunk)
+        ):
+            documents[row["id"]] = row
+
+    out = defaultdict(list)
+    seen = set()
+
+    for m in mappings:
+        tid = str(m["topic_id"])
+        qid = m["past_paper_question_id"]
+
+        if (tid, qid) in seen:
+            continue
+        seen.add((tid, qid))
+
+        q = questions.get(qid)
+        doc = documents.get(q["document_id"]) if q else None
+
+        if not q or not doc:
+            continue
+
+        out[tid].append({
+            "question_id": q["id"],
+            "question_number": q.get("question_number"),
+            "question_text": q["question_text"],
+            "marks": q.get("marks"),
+            "paper_year": q.get("paper_year") or doc.get("academic_year"),
+            "page_number": q.get("page_number"),
+            "document_id": doc["id"],
+            "document_title": doc.get("title") or doc.get("original_filename"),
+        })
+
+    return out
+
+
 def get_topic_priorities(user_id, course_id):
     topics = _course_topics(user_id, course_id)
     stats = _topic_stats(user_id, course_id)
@@ -368,6 +455,13 @@ def get_topic_priorities(user_id, course_id):
     sizes = _branch_sizes(topics)
     total_size = sum(sizes.values()) or 1
 
+    # One batched lookup for every topic instead of one per topic.
+    evidence_by_topic = _question_evidence_bulk(
+        user_id,
+        course_id,
+        [str(t["id"]) for t in topics]
+    )
+
     result = []
 
     for topic in topics:
@@ -378,11 +472,7 @@ def get_topic_priorities(user_id, course_id):
             stat.get("paper_frequency_percentage") or 0
         ) / 100.0
 
-        evidence = _question_evidence(
-            user_id,
-            course_id,
-            topic_id
-        )
+        evidence = evidence_by_topic.get(topic_id, [])
 
         marks = [
             float(item["marks"])
